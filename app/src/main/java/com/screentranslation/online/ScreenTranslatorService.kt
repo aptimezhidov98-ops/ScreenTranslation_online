@@ -1,0 +1,168 @@
+package com.screentranslation.online
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+class ScreenTranslatorService : Service() {
+    companion object {
+        const val ACTION_START = "com.screentranslation.online.START"
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        private const val CHANNEL_ID = "screen_translation"
+        private const val NOTIFICATION_ID = 71
+    }
+
+    private var projection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var overlay: TextView? = null
+    private var lastFrameAt = 0L
+    private var processing = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_START) {
+            createNotificationChannel()
+            startForeground(NOTIFICATION_ID, buildNotification())
+            val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+            val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(EXTRA_RESULT_DATA)
+            }
+            if (data != null) startCapture(resultCode, data)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startCapture(resultCode: Int, data: Intent) {
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projection = manager.getMediaProjection(resultCode, data)
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+
+        imageReader?.setOnImageAvailableListener({ reader ->
+            val now = System.currentTimeMillis()
+            if (now - lastFrameAt < 1200 || processing) {
+                reader.acquireLatestImage()?.close()
+                return@setOnImageAvailableListener
+            }
+            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+            lastFrameAt = now
+            processing = true
+            try {
+                recognizer.process(InputImage.fromMediaImage(image, 0))
+                    .addOnSuccessListener { result ->
+                        val text = result.textBlocks.joinToString("\n") { it.text }.trim()
+                        if (text.isNotEmpty()) showOverlay(text)
+                    }
+                    .addOnCompleteListener {
+                        processing = false
+                        image.close()
+                    }
+            } catch (_: Exception) {
+                processing = false
+                image.close()
+            }
+        }, handler)
+
+        projection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { stopSelf() }
+        }, handler)
+
+        virtualDisplay = projection?.createVirtualDisplay(
+            "ScreenTranslationCapture", width, height, density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface, null, handler
+        )
+    }
+
+    private fun showOverlay(text: String) {
+        handler.post {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            if (overlay == null) {
+                overlay = TextView(this).apply {
+                    setTextColor(0xFFFFFFFF.toInt())
+                    setBackgroundColor(0xDD202020.toInt())
+                    textSize = 16f
+                    setPadding(18, 12, 18, 12)
+                }
+                val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
+                }
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    type,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply { gravity = Gravity.TOP }
+                wm.addView(overlay, params)
+            }
+            // Temporary OCR preview. Translation and region-by-region replacement are next milestones.
+            overlay?.text = "OCR (распознанный текст):\n$text"
+        }
+    }
+
+    private fun buildNotification(): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_search)
+            .setContentTitle("Screen Translation Online")
+            .setContentText("Захват экрана активен")
+            .setOngoing(true)
+            .build()
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = NotificationChannel(CHANNEL_ID, "Перевод экрана", NotificationManager.IMPORTANCE_LOW)
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            overlay?.let { wm.removeView(it) }
+        } catch (_: Exception) { }
+        overlay = null
+        virtualDisplay?.release()
+        imageReader?.close()
+        projection?.stop()
+        recognizer.close()
+        super.onDestroy()
+    }
+}
