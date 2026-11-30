@@ -120,9 +120,9 @@ class ScreenTranslatorService : Service() {
                 recognizer.process(InputImage.fromBitmap(bitmap, 0))
                     .addOnSuccessListener { result ->
                         ocrCount++
-                        val text = result.textBlocks.joinToString("\\n") { it.text }.trim()
+                        val text = result.textBlocks.joinToString("\n") { it.text }.trim()
                         if (text.isNotEmpty()) {
-                            showStatus("OCR работает. Проверок: $ocrCount\\n\\n$text")
+                            showStatus("OCR работает. Проверок: $ocrCount\n\n$text")
                         } else {
                             showStatus("Кадры поступают ($frameCount), но текст пока не найден. Открой экран с чёткими надписями.")
                         }
