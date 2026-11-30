@@ -27,6 +27,11 @@ import androidx.core.app.ServiceCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.google.mlkit.nl.languageid.LanguageIdentification
+import com.google.mlkit.nl.translate.DownloadConditions
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
 
 class ScreenTranslatorService : Service() {
     companion object {
@@ -45,6 +50,12 @@ class ScreenTranslatorService : Service() {
     private var processing = false
     private var frameCount = 0
     private var ocrCount = 0
+    private var activeTranslator: Translator? = null
+    private var activeSourceLanguage: String? = null
+    private var lastSubmittedText = ""
+    private var lastTranslation = ""
+    private var translationInProgress = false
+    private val languageIdentifier by lazy { LanguageIdentification.getClient() }
     private val handler = Handler(Looper.getMainLooper())
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
@@ -122,9 +133,9 @@ class ScreenTranslatorService : Service() {
                         ocrCount++
                         val text = result.textBlocks.joinToString("\n") { it.text }.trim()
                         if (text.isNotEmpty()) {
-                            showStatus("OCR работает. Проверок: $ocrCount\n\n$text")
+                            translateRecognizedText(text)
                         } else {
-                            showStatus("Кадры поступают ($frameCount), но текст пока не найден. Открой экран с чёткими надписями.")
+                            showStatus("Захват работает. Ожидаю текст…")
                         }
                     }
                     .addOnFailureListener { error ->
@@ -156,6 +167,81 @@ class ScreenTranslatorService : Service() {
             imageReader?.surface, null, handler
         ) ?: throw IllegalStateException("Не удалось создать виртуальный экран")
         showStatus("Захват запущен. Ожидаем первый кадр…")
+    }
+
+    private fun translateRecognizedText(text: String) {
+        if (translationInProgress || text == lastSubmittedText && lastTranslation.isNotEmpty()) return
+        lastSubmittedText = text
+        translationInProgress = true
+        showStatus("Распознан текст. Определяю язык…")
+
+        languageIdentifier.identifyLanguage(text)
+            .addOnSuccessListener { languageTag ->
+                if (languageTag == "und") {
+                    translationInProgress = false
+                    showStatus("Не удалось определить язык текста. Попробуйте экран с более крупной надписью.")
+                    return@addOnSuccessListener
+                }
+
+                val sourceLanguage = TranslateLanguage.fromLanguageTag(languageTag)
+                if (sourceLanguage == null) {
+                    translationInProgress = false
+                    showStatus("Язык $languageTag распознан, но офлайн-переводчик его не поддерживает.")
+                    return@addOnSuccessListener
+                }
+
+                if (sourceLanguage == TranslateLanguage.RUSSIAN) {
+                    translationInProgress = false
+                    lastTranslation = text
+                    showStatus("Обнаружен русский текст:\n\n$text")
+                    return@addOnSuccessListener
+                }
+
+                if (activeTranslator == null || activeSourceLanguage != sourceLanguage) {
+                    activeTranslator?.close()
+                    activeSourceLanguage = sourceLanguage
+                    activeTranslator = Translation.getClient(
+                        TranslatorOptions.Builder()
+                            .setSourceLanguage(sourceLanguage)
+                            .setTargetLanguage(TranslateLanguage.RUSSIAN)
+                            .build()
+                    )
+                }
+
+                val translator = activeTranslator
+                if (translator == null) {
+                    translationInProgress = false
+                    showStatus("Не удалось создать переводчик.")
+                    return@addOnSuccessListener
+                }
+
+                showStatus("Язык: $languageTag. Загружаю языковую модель…")
+                val conditions = DownloadConditions.Builder().build()
+                translator.downloadModelIfNeeded(conditions)
+                    .addOnSuccessListener {
+                        if (text != lastSubmittedText) return@addOnSuccessListener
+                        showStatus("Перевожу на русский…")
+                        translator.translate(text)
+                            .addOnSuccessListener { translated ->
+                                lastTranslation = translated
+                                if (text == lastSubmittedText) {
+                                    showStatus("Перевод на русский:\n\n$translated")
+                                }
+                            }
+                            .addOnFailureListener { error ->
+                                showStatus("Ошибка перевода: ${error.localizedMessage ?: error.javaClass.simpleName}")
+                            }
+                            .addOnCompleteListener { translationInProgress = false }
+                    }
+                    .addOnFailureListener { error ->
+                        showStatus("Не удалось загрузить модель $languageTag. Проверьте интернет: ${error.localizedMessage ?: error.javaClass.simpleName}")
+                        translationInProgress = false
+                    }
+            }
+            .addOnFailureListener { error ->
+                showStatus("Ошибка определения языка: ${error.localizedMessage ?: error.javaClass.simpleName}")
+                translationInProgress = false
+            }
     }
 
     private fun showStatus(message: String) {
@@ -219,6 +305,8 @@ class ScreenTranslatorService : Service() {
         imageReader?.close()
         projection?.stop()
         recognizer.close()
+        languageIdentifier.close()
+        activeTranslator?.close()
         super.onDestroy()
     }
 }
