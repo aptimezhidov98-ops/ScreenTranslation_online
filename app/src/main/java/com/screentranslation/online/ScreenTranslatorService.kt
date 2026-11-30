@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.ImageFormat
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -90,7 +91,7 @@ class ScreenTranslatorService : Service() {
         projection = manager.getMediaProjection(resultCode, data)
             ?: throw IllegalStateException("MediaProjection не создана")
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+        imageReader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
         imageReader?.setOnImageAvailableListener({ reader ->
             val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
             if (image == null) return@setOnImageAvailableListener
