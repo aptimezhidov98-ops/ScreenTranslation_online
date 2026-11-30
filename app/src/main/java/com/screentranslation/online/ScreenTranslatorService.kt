@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -21,6 +22,7 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -40,6 +42,8 @@ class ScreenTranslatorService : Service() {
     private var overlay: TextView? = null
     private var lastFrameAt = 0L
     private var processing = false
+    private var frameCount = 0
+    private var ocrCount = 0
     private val handler = Handler(Looper.getMainLooper())
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
@@ -48,7 +52,13 @@ class ScreenTranslatorService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_START) {
             createNotificationChannel()
-            startForeground(NOTIFICATION_ID, buildNotification())
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= 29) {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            showStatus("Служба запущена. Подключаем захват экрана…")
             val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
             val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                 intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -56,7 +66,15 @@ class ScreenTranslatorService : Service() {
                 @Suppress("DEPRECATION")
                 intent.getParcelableExtra(EXTRA_RESULT_DATA)
             }
-            if (data != null) startCapture(resultCode, data)
+            if (data != null) {
+                try {
+                    startCapture(resultCode, data)
+                } catch (e: Exception) {
+                    showStatus("Ошибка запуска захвата: ${e.javaClass.simpleName}: ${e.message}")
+                }
+            } else {
+                showStatus("Ошибка: Android не передал разрешение на захват экрана.")
+            }
         }
         return START_NOT_STICKY
     }
@@ -70,73 +88,96 @@ class ScreenTranslatorService : Service() {
         val density = metrics.densityDpi
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projection = manager.getMediaProjection(resultCode, data)
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            ?: throw IllegalStateException("MediaProjection не создана")
 
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         imageReader?.setOnImageAvailableListener({ reader ->
+            val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
+            if (image == null) return@setOnImageAvailableListener
+            frameCount++
             val now = System.currentTimeMillis()
-            if (now - lastFrameAt < 1200 || processing) {
-                reader.acquireLatestImage()?.close()
+            if (now - lastFrameAt < 1000 || processing) {
+                image.close()
                 return@setOnImageAvailableListener
             }
-            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             lastFrameAt = now
             processing = true
+            updateStatus("Захват работает. Кадров получено: $frameCount. Проверяем текст…")
             try {
                 recognizer.process(InputImage.fromMediaImage(image, 0))
                     .addOnSuccessListener { result ->
-                        val text = result.textBlocks.joinToString("\n") { it.text }.trim()
-                        if (text.isNotEmpty()) showOverlay(text)
+                        ocrCount++
+                        val text = result.textBlocks.joinToString("\\n") { it.text }.trim()
+                        if (text.isNotEmpty()) {
+                            showStatus("OCR работает. Проверок: $ocrCount\\n\\n$text")
+                        } else {
+                            showStatus("Кадры поступают ($frameCount), но текст пока не найден. Открой экран с чёткими надписями.")
+                        }
+                    }
+                    .addOnFailureListener { error ->
+                        showStatus("Ошибка OCR: ${error.localizedMessage ?: error.javaClass.simpleName}")
                     }
                     .addOnCompleteListener {
                         processing = false
                         image.close()
                     }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 processing = false
                 image.close()
+                showStatus("Ошибка обработки кадра: ${e.localizedMessage ?: e.javaClass.simpleName}")
             }
         }, handler)
 
         projection?.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { stopSelf() }
+            override fun onStop() {
+                showStatus("Захват экрана остановлен Android.")
+                stopSelf()
+            }
         }, handler)
 
         virtualDisplay = projection?.createVirtualDisplay(
             "ScreenTranslationCapture", width, height, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface, null, handler
-        )
+        ) ?: throw IllegalStateException("Не удалось создать виртуальный экран")
+        showStatus("Захват запущен. Ожидаем первый кадр…")
     }
 
-    private fun showOverlay(text: String) {
+    private fun showStatus(message: String) {
         handler.post {
-            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-            if (overlay == null) {
-                overlay = TextView(this).apply {
-                    setTextColor(0xFFFFFFFF.toInt())
-                    setBackgroundColor(0xDD202020.toInt())
-                    textSize = 16f
-                    setPadding(18, 12, 18, 12)
+            try {
+                val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                if (overlay == null) {
+                    overlay = TextView(this).apply {
+                        setTextColor(0xFFFFFFFF.toInt())
+                        setBackgroundColor(0xE6222938.toInt())
+                        textSize = 14f
+                        setPadding(16, 12, 16, 12)
+                        maxLines = 8
+                    }
+                    val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else {
+                        @Suppress("DEPRECATION")
+                        WindowManager.LayoutParams.TYPE_PHONE
+                    }
+                    val params = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        type,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT
+                    ).apply { gravity = Gravity.TOP }
+                    wm.addView(overlay, params)
                 }
-                val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else {
-                    @Suppress("DEPRECATION")
-                    WindowManager.LayoutParams.TYPE_PHONE
-                }
-                val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    type,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT
-                ).apply { gravity = Gravity.TOP }
-                wm.addView(overlay, params)
+                overlay?.text = message
+            } catch (e: Exception) {
+                android.util.Log.e("ScreenTranslation", "Cannot show diagnostic overlay", e)
             }
-            // Temporary OCR preview. Translation and region-by-region replacement are next milestones.
-            overlay?.text = "OCR (распознанный текст):\n$text"
         }
     }
+
+    private fun updateStatus(message: String) = showStatus(message)
 
     private fun buildNotification(): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
