@@ -7,10 +7,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.graphics.ImageFormat
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -91,7 +91,7 @@ class ScreenTranslatorService : Service() {
         projection = manager.getMediaProjection(resultCode, data)
             ?: throw IllegalStateException("MediaProjection не создана")
 
-        imageReader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         imageReader?.setOnImageAvailableListener({ reader ->
             val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
             if (image == null) return@setOnImageAvailableListener
@@ -104,8 +104,20 @@ class ScreenTranslatorService : Service() {
             lastFrameAt = now
             processing = true
             updateStatus("Захват работает. Кадров получено: $frameCount. Проверяем текст…")
+            var bitmap: Bitmap? = null
             try {
-                recognizer.process(InputImage.fromMediaImage(image, 0))
+                val plane = image.planes[0]
+                val pixelStride = plane.pixelStride
+                val rowPadding = plane.rowStride - pixelStride * width
+                val paddedWidth = width + rowPadding / pixelStride
+                val paddedBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+                paddedBitmap.copyPixelsFromBuffer(plane.buffer)
+                bitmap = if (paddedWidth == width) paddedBitmap else {
+                    val cropped = Bitmap.createBitmap(paddedBitmap, 0, 0, width, height)
+                    paddedBitmap.recycle()
+                    cropped
+                }
+                recognizer.process(InputImage.fromBitmap(bitmap, 0))
                     .addOnSuccessListener { result ->
                         ocrCount++
                         val text = result.textBlocks.joinToString("\\n") { it.text }.trim()
@@ -120,10 +132,12 @@ class ScreenTranslatorService : Service() {
                     }
                     .addOnCompleteListener {
                         processing = false
+                        bitmap?.recycle()
                         image.close()
                     }
             } catch (e: Exception) {
                 processing = false
+                bitmap?.recycle()
                 image.close()
                 showStatus("Ошибка обработки кадра: ${e.localizedMessage ?: e.javaClass.simpleName}")
             }
